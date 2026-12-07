@@ -1,0 +1,183 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>UDOM-SDC Attendance</title>
+  <script src="https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
+  <style>
+    :root { --navy:#1B2A4A; --gold:#D97706; --ok:#15803d; --bad:#b91c1c; --warn:#b45309; }
+    * { box-sizing:border-box; margin:0; padding:0; }
+    body { font-family: Arial, Helvetica, sans-serif; background:#f3f4f6; color:#111827; }
+    header { background:var(--navy); color:#fff; padding:14px 16px; }
+    header h1 { font-size:18px; } header h1 span { color:var(--gold); }
+    header p { font-size:13px; opacity:.85; margin-top:4px; }
+    main { max-width:480px; margin:0 auto; padding:16px; }
+    .card { background:#fff; border-radius:12px; padding:16px; margin-bottom:14px; box-shadow:0 1px 3px rgba(0,0,0,.08); }
+    .count { display:flex; justify-content:space-between; align-items:center; font-size:15px; }
+    .count b { font-size:22px; color:var(--navy); }
+    #reader { width:100%; border-radius:10px; overflow:hidden; }
+    label { font-size:13px; font-weight:bold; display:block; margin-bottom:6px; }
+    input { width:100%; padding:12px; font-size:16px; border:1px solid #d1d5db; border-radius:8px; }
+    button { width:100%; padding:12px; font-size:16px; border:0; border-radius:8px; background:var(--navy); color:#fff; font-weight:bold; margin-top:10px; cursor:pointer; }
+    button.secondary { background:#e5e7eb; color:#111827; }
+    .row { display:flex; gap:8px; } .row button { margin-top:0; width:auto; padding:12px 16px; }
+    #result { display:none; border-radius:12px; padding:18px; color:#fff; margin-bottom:14px; }
+    #result h2 { font-size:22px; margin-bottom:6px; } #result p { font-size:15px; }
+    .PRESENT { background:var(--ok); } .DUPLICATE { background:#1d4ed8; }
+    .NOT_PAID, .EXPIRED, .INACTIVE { background:var(--warn); }
+    .UNKNOWN, .INVALID, .PIN, .ERROR { background:var(--bad); }
+    .hidden { display:none; }
+    small { color:#6b7280; font-size:12px; display:block; margin-top:8px; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>&lt;<span>SDC</span>&gt; Attendance</h1>
+    <p id="sessionLine">Loading session...</p>
+  </header>
+
+  <main>
+    <div class="card" id="pinCard">
+      <label for="pin">Scanner PIN</label>
+      <input id="pin" type="password" inputmode="numeric" placeholder="Enter PIN">
+      <button id="startBtn">Start scanning</button>
+    </div>
+
+    <div id="scanArea" class="hidden">
+      <div id="result"></div>
+
+      <div class="card count">
+        <span>Present this session</span>
+        <b id="presentCount">0</b>
+      </div>
+
+      <div class="card">
+        <div id="reader"></div>
+        <small>Hold the QR code on the back of the ID card inside the box.</small>
+      </div>
+
+      <div class="card">
+        <label for="photo">Live camera not working? Take a photo of the QR</label>
+        <input id="photo" type="file" accept="image/*" capture="environment">
+      </div>
+
+      <div class="card">
+        <label for="manualId">Or type the ID</label>
+        <div class="row">
+          <input id="manualId" placeholder="SDC-2026-0045">
+          <button id="manualBtn">Mark</button>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <script>
+    // Paste the Apps Script web app URL (ends with /exec) here after deploying.
+    const API_URL = 'https://script.google.com/macros/s/AKfycbwDyEvDpodhH2y4-ve-XqPhhNvMj5DJpNTOWgJmFKkVftoTuMZIrEN-M0AXLAX4F20jug/exec';
+
+    const el = id => document.getElementById(id);
+    let pin = '';
+    let busy = false;
+    let lastText = '';
+    let lastTime = 0;
+    let scanner = null;
+
+    async function refreshInfo() {
+      try {
+        const res = await fetch(API_URL + '?action=info');
+        const info = await res.json();
+        el('sessionLine').textContent = info.session + ' · ' + info.date + ' · ' + info.semester;
+        el('presentCount').textContent = info.present + ' / ' + info.totalMembers;
+      } catch (e) {
+        el('sessionLine').textContent = 'Cannot reach the attendance sheet. Check internet.';
+      }
+    }
+
+    function showResult(r) {
+      const box = el('result');
+      box.className = r.code;
+      box.innerHTML = '';
+      const h = document.createElement('h2'); h.textContent = r.title;
+      const p = document.createElement('p'); p.textContent = r.detail || '';
+      box.append(h, p);
+      box.style.display = 'block';
+      if (navigator.vibrate) navigator.vibrate(r.ok ? 80 : [80, 60, 80]);
+    }
+
+    async function send(text) {
+      // Ignore the same card being read again within 4 seconds.
+      const now = Date.now();
+      if (busy || (text === lastText && now - lastTime < 4000)) return;
+      busy = true; lastText = text; lastTime = now;
+
+      try {
+        // text/plain keeps this a "simple" request, so Apps Script accepts it without CORS preflight.
+        const res = await fetch(API_URL, {
+          method: 'POST',
+          headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+          body: JSON.stringify({ raw: text, pin: pin })
+        });
+        const r = await res.json();
+        showResult(r);
+        if (r.code === 'PIN') {
+          stopScanner();
+          el('scanArea').classList.add('hidden');
+          el('pinCard').classList.remove('hidden');
+        }
+        refreshInfo();
+      } catch (e) {
+        showResult({ ok: false, code: 'ERROR', title: 'Could not save', detail: 'Check internet and scan again.' });
+      } finally {
+        busy = false;
+      }
+    }
+
+    function startScanner() {
+      scanner = new Html5Qrcode('reader');
+      scanner.start(
+        { facingMode: 'environment' },
+        { fps: 10, qrbox: { width: 240, height: 240 } },
+        text => send(text),
+        () => {}
+      ).catch(() => {
+        showResult({ ok: false, code: 'ERROR', title: 'Camera blocked', detail: 'Allow camera access, or use the photo or ID options below.' });
+      });
+    }
+
+    function stopScanner() {
+      if (scanner) { scanner.stop().catch(() => {}); scanner = null; }
+    }
+
+    el('startBtn').addEventListener('click', () => {
+      pin = el('pin').value.trim();
+      if (!pin) return;
+      el('pinCard').classList.add('hidden');
+      el('scanArea').classList.remove('hidden');
+      startScanner();
+    });
+
+    el('photo').addEventListener('change', async (event) => {
+      const file = event.target.files[0];
+      if (!file) return;
+      try {
+        const reader = new Html5Qrcode('reader-file-tmp', false);
+        const text = await reader.scanFile(file, false);
+        lastText = '';
+        send(text);
+      } catch (e) {
+        showResult({ ok: false, code: 'ERROR', title: 'No QR found', detail: 'Take the photo closer and in good light.' });
+      }
+      event.target.value = '';
+    });
+
+    el('manualBtn').addEventListener('click', () => {
+      const v = el('manualId').value.trim();
+      if (v) { lastText = ''; send(v); el('manualId').value = ''; }
+    });
+
+    refreshInfo();
+  </script>
+  <div id="reader-file-tmp" class="hidden"></div>
+</body>
+</html>
